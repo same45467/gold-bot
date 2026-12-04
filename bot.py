@@ -37,9 +37,9 @@ def send(text):
 
 
 def get_hourly_bars():
-    """Last ~1500 hourly gold candles (about 13 weeks), timestamps in UK time."""
+    """Last ~600 hourly gold candles, timestamps in UK time."""
     r = requests.get("https://api.twelvedata.com/time_series", timeout=30, params={
-        "symbol": "XAU/USD", "interval": "1h", "outputsize": 1500,
+        "symbol": "XAU/USD", "interval": "1h", "outputsize": 600,
         "timezone": "Europe/London", "apikey": TWELVEDATA_KEY})
     data = r.json()
     if data.get("status") != "ok":
@@ -49,6 +49,22 @@ def get_hourly_bars():
         t = datetime.strptime(v["datetime"], "%Y-%m-%d %H:%M:%S").replace(tzinfo=UK)
         bars.append((t, float(v["high"]), float(v["low"]), float(v["close"])))
     return sorted(bars)
+
+
+def get_daily_closes(today):
+    """Closing prices of the last completed weekdays (for the 50-day average)."""
+    r = requests.get("https://api.twelvedata.com/time_series", timeout=30, params={
+        "symbol": "XAU/USD", "interval": "1day", "outputsize": 90,
+        "timezone": "Europe/London", "apikey": TWELVEDATA_KEY})
+    data = r.json()
+    if data.get("status") != "ok":
+        raise RuntimeError(f"Twelve Data daily error: {data}")
+    closes = {}
+    for v in data["values"]:
+        d = datetime.strptime(v["datetime"][:10], "%Y-%m-%d").date()
+        if d < today and d.weekday() < 5:        # completed weekdays only (skips Sunday stubs and today)
+            closes[d] = float(v["close"])
+    return [closes[d] for d in sorted(closes)]
 
 
 def compute_levels(bars, now):
@@ -61,18 +77,16 @@ def compute_levels(bars, now):
         raise RuntimeError(f"Only {len(todays)} hourly candles for today - market closed or data missing")
     hi = max(b[1] for b in todays); lo = min(b[2] for b in todays); last = todays[-1][3]
     # 2) ATR: mean (high-low) of the last 14 completed weekdays, each day = 00:00-24:00 UK
-    #    SMA: mean of the last 50 completed weekdays' closing prices
-    days, closes = {}, {}
-    for t, h, l, c in bars:          # bars are in time order, so the last close seen is that day's close
+    days = {}
+    for t, h, l, c in bars:
         d = t.date()
         if d < today and d.weekday() < 5:
-            dh, dl = days.get(d, (h, l)); days[d] = (max(dh, h), min(dl, l)); closes[d] = c
+            dh, dl = days.get(d, (h, l)); days[d] = (max(dh, h), min(dl, l))
     ordered = sorted(days)
-    if len(ordered) < SMA_DAYS:
-        raise RuntimeError("Not enough history for ATR / 50-day average")
+    if len(ordered) < ATR_DAYS:
+        raise RuntimeError("Not enough history for ATR")
     atr = sum(days[d][0] - days[d][1] for d in ordered[-ATR_DAYS:]) / ATR_DAYS
-    sma = sum(closes[d] for d in ordered[-SMA_DAYS:]) / SMA_DAYS
-    return hi, lo, last, atr, sma
+    return hi, lo, last, atr
 
 
 def position_size(atr, price):
@@ -91,11 +105,22 @@ def main():
         print("Not 21:xx UK on a weekday - exiting.", now); return
     try:
         bars = get_hourly_bars()
-        hi, lo, last, atr, sma = compute_levels(bars, now)
+        hi, lo, last, atr = compute_levels(bars, now)
     except Exception as e:
         send(f"⚠️ Gold bot error tonight - no orders. ({e})"); raise
-    trend = (last - sma) / atr
-    if abs(trend) < MIN_TREND_ATR:
+    # 50-day trend check (if it can't be done, still send orders but say so)
+    trend, trend_note = None, ""
+    try:
+        closes = get_daily_closes(now.date())
+        print("daily closes received:", len(closes))
+        if len(closes) >= SMA_DAYS:
+            sma = sum(closes[-SMA_DAYS:]) / SMA_DAYS
+            trend = (last - sma) / atr
+        else:
+            trend_note = f"⚠️ Trend check unavailable (only {len(closes)} days of data) - orders sent anyway"
+    except Exception as e:
+        trend_note = f"⚠️ Trend check unavailable ({e}) - orders sent anyway"
+    if trend is not None and abs(trend) < MIN_TREND_ATR:
         msg = (f"⏸ GOLD - NO TRADE tonight ({now:%a %d %b})\n"
                f"Close any open gold trade + cancel old orders, but place nothing new.\n\n"
                f"Reason: no clear trend. Gold {last:.2f} is only {abs(trend):.2f} ATR from its "
@@ -114,7 +139,8 @@ def main():
         f"   Take profit {lo - TARGET_R * sd:.2f}\n\n"
         f"Size: £{pos} position on EACH order (risk ≈ £{risk} each)\n"
         f"Gold now ≈ {last:.2f} | ATR ${atr:.1f}\n"
-        f"Trend: {'UP' if trend > 0 else 'DOWN'} {abs(trend):.1f} ATR from 50-day avg - OK to trade"
+        + (f"Trend: {'UP' if trend > 0 else 'DOWN'} {abs(trend):.1f} ATR from 50-day avg - OK to trade"
+           if trend is not None else trend_note)
     )
     print(msg); send(msg)
 
